@@ -869,6 +869,64 @@ function runDedupSchemaMigration() {
   }
 }
 
+// A source site that moved to a new domain (go-manga.com started redirecting
+// every page to go-mangax.com around 2026-11-28, and every link on its pages
+// now points at the new host). Discovery only follows same-origin links, so
+// until stored URLs follow the move the bot found 0 series / 0 chapters.
+// Stored URLs are rewritten to the new host once at startup (see
+// migrateMovedSourceHosts) instead of being re-discovered, so every chapter
+// keeps its id and 'done' status - nothing already downloaded is fetched
+// again. Env values and CLI URLs naming the old host are mapped the same way.
+// Each entry is an exact '://host' prefix; neither is a substring of the
+// other, so the rewrite is safe to run on every start.
+const MOVED_SOURCE_HOSTS = [
+  ['://www.go-manga.com', '://www.go-mangax.com'],
+  ['://go-manga.com', '://www.go-mangax.com'],
+];
+
+function canonicalSourceUrl(url) {
+  if (typeof url !== 'string') return url;
+  for (const [from, to] of MOVED_SOURCE_HOSTS) {
+    const at = url.indexOf(from);
+    // Only the scheme's own '://', never a match deeper in a query string.
+    if (at > 0 && at <= 'https'.length && /^https?$/i.test(url.slice(0, at))) {
+      const rest = url.slice(at + from.length);
+      if (rest === '' || /^[/?#:]/.test(rest)) return url.slice(0, at) + to + rest;
+    }
+  }
+  return url;
+}
+
+function migrateMovedSourceHosts() {
+  const runMigration = sqliteDb.transaction(() => {
+    const counts = { series: 0, chapters: 0, store: 0 };
+    for (const [from, to] of MOVED_SOURCE_HOSTS) {
+      const like = `%${from}%`;
+      counts.series += sqliteDb.prepare(`
+        UPDATE series SET
+          seriesUrl = replace(seriesUrl, @from, @to),
+          sourceUrlsJson = replace(sourceUrlsJson, @from, @to),
+          metadataJson = replace(metadataJson, @from, @to),
+          dedupStateJson = replace(dedupStateJson, @from, @to)
+        WHERE seriesUrl LIKE @like OR sourceUrlsJson LIKE @like
+           OR metadataJson LIKE @like OR dedupStateJson LIKE @like
+      `).run({ from, to, like }).changes;
+      counts.chapters += sqliteDb.prepare(
+        'UPDATE chapters SET url = replace(url, @from, @to) WHERE url LIKE @like'
+      ).run({ from, to, like }).changes;
+      counts.store += sqliteDb.prepare(
+        'UPDATE store SET data = replace(data, @from, @to) WHERE data LIKE @like'
+      ).run({ from, to, like }).changes;
+    }
+    return counts;
+  });
+  const counts = runMigration();
+  if (counts.series || counts.chapters || counts.store) {
+    console.log(`[host-move] rewrote stored URLs to the new domain: ${counts.series} series, ${counts.chapters} chapter(s), ${counts.store} app-state row(s) - statuses unchanged, nothing re-downloaded`);
+  }
+}
+
+migrateMovedSourceHosts();
 dbCache = loadDbFromDisk();
 seriesCache = buildSeriesTree();
 runDedupSchemaMigration();
@@ -2567,6 +2625,18 @@ function validateChapterForPublish(db, series, chapter) {
     problems.push('ชื่อตอนเป็นข้อความปุ่ม (nav label)');
   }
 
+  // The website keys chapters by (series, number taken from the name), so a
+  // second chapter with the same number silently REPLACES the live one's
+  // pages. Seen on go-mangax 2026-12: Nano Machine's list labels /...-144/,
+  // /-145/, /-146/ all "ตอนที่ 140". Zero such clashes among done chapters
+  // when this was added, so this only fires on genuinely ambiguous cases.
+  const number = extractLeadingNumber(chapter.name);
+  if (number !== null) {
+    const clash = (series.chapters || []).find(c =>
+      c.id !== chapter.id && c.status === 'done' && c.url !== chapter.url && extractLeadingNumber(c.name) === number);
+    if (clash) problems.push(`เลขตอน ${number} ซ้ำกับตอนที่ขึ้นเว็บแล้ว (${clash.url}) - ถ้าปล่อยจะทับหน้าของตอนเดิม`);
+  }
+
   // (No "chapter number vs URL number" rule: tried against 3,930 live
   // chapters it only produced false alarms - source sites write 37.5 as
   // ตอนที่-37-5 and even typo 32 as ตอนที่-3-2.)
@@ -2862,7 +2932,8 @@ async function scrapeChapterCoreAttempt(db, series, chapter) {
     if (resumingIncomplete) {
       for (const img of chapter.images) {
         if (img.originalUrl && img.contentHash && img.relativePath?.startsWith(chapterKeyPrefix)) {
-          reusablePages.set(`${img.order}|${img.originalUrl}`, img);
+          // images.originalUrl is not migrated (600k rows) - compare canonically.
+          reusablePages.set(`${img.order}|${canonicalSourceUrl(img.originalUrl)}`, img);
         }
       }
     }
@@ -3785,7 +3856,7 @@ const RECHECK_COOLDOWN_BASE_MS = 3 * 60 * 1000; // 3, 6, 9, 12, 15 min between r
 // default that could silently stop discovery if the env var is forgotten
 // somewhere.
 const ACTIVE_DISCOVERY_ORIGINS = (process.env.ACTIVE_DISCOVERY_ORIGINS || '')
-  .split(',').map(s => s.trim()).filter(Boolean);
+  .split(',').map(s => canonicalSourceUrl(s.trim())).filter(Boolean);
 
 function isDiscoveryActiveForOrigin(origin) {
   return ACTIVE_DISCOVERY_ORIGINS.length === 0 || ACTIVE_DISCOVERY_ORIGINS.includes(origin);
@@ -4518,7 +4589,7 @@ const MIN_EXPECTED_SERIES_LINKS_PER_PAGE = 3;
 // Which site homepages get the check at all - empty/unset = feature off
 // (opt-in, same posture as ACTIVE_DISCOVERY_ORIGINS above).
 const LATEST_UPDATES_SITE_URLS = (process.env.LATEST_UPDATES_SITE_URLS || '')
-  .split(',').map(s => s.trim()).filter(Boolean);
+  .split(',').map(s => canonicalSourceUrl(s.trim())).filter(Boolean);
 
 // Walks up to `maxPages` of a site's listing pages (following whatever
 // pagination discoverSeriesLinksFromHtml/findNextListingPageUrl - the same
@@ -4882,7 +4953,9 @@ function parseArgs(argv) {
   const nameFlag = rest.find(a => a.startsWith('--name='));
   const name = nameFlag ? nameFlag.slice('--name='.length) : undefined;
   const dryRun = rest.includes('--dry-run');
-  return { cmd, arg, stealth, name, dryRun };
+  // A URL argument naming a moved host (see MOVED_SOURCE_HOSTS) maps to the
+  // new one, so `check-latest-updates https://www.go-manga.com/` still works.
+  return { cmd, arg: canonicalSourceUrl(arg), stealth, name, dryRun };
 }
 
 // Every command shares one Chrome profile dir (CHROME_PROFILE_DIR above),
